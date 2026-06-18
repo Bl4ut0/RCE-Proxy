@@ -20,9 +20,9 @@ let wclLastLaunchTime = 0;
 let discordLastRequestTime = 0;
 
 // Configurable queue intervals
-const DEFAULT_WCL_MAX_CONCURRENT = 5;
+const DEFAULT_WCL_MAX_CONCURRENT = 1;
 const DEFAULT_WCL_LAUNCH_SPACING_MS = 300;
-const DEFAULT_WCL_V2_MAX_CONCURRENT = 15;
+const DEFAULT_WCL_V2_MAX_CONCURRENT = 4;
 const DEFAULT_WCL_V2_LAUNCH_SPACING_MS = 0;
 const DISCORD_QUEUE_INTERVAL_MS = 500;
 
@@ -70,11 +70,44 @@ function getQueueDelay(lastRequestTimeRef, intervalMs) {
 
 export default {
   async fetch(request, env) {
+    const url = new URL(request.url);
+
+    // Redirect direct browser GET requests (except health check) to the repository to obscure endpoint existence
+    if (request.method === 'GET' && url.pathname !== '/healthz') {
+      return Response.redirect('https://github.com/Bl4ut0/Report-Card-Enhancements', 302);
+    }
+
+    // If BACKEND_URL is configured, the worker acts as a secure relay/forwarder to a self-hosted instance.
+    // This allows hiding the home IP address / reverse proxy domain from the Google Sheets client.
+    if (env.BACKEND_URL) {
+      const backendUrl = new URL(env.BACKEND_URL);
+      const targetUrl = new URL(url.pathname + url.search, backendUrl);
+
+      const headers = new Headers(request.headers);
+      const fetchOpts = {
+        method: request.method,
+        headers: headers
+      };
+      if (request.method !== 'GET' && request.method !== 'HEAD' && request.body) {
+        fetchOpts.body = request.body;
+      }
+
+      try {
+        return await fetch(targetUrl.toString(), fetchOpts);
+      } catch (err) {
+        return new Response(`Worker Relay Error: Failed to forward request to backend: ${err.message}`, {
+          status: 502,
+          headers: {
+            'x-wcl-proxy-relayed': 'true',
+            'x-wcl-proxy-runtime': 'cloudflare-worker'
+          }
+        });
+      }
+    }
+
     if (request.method !== 'POST') {
       return new Response('Method Not Allowed', { status: 405 });
     }
-
-    const url = new URL(request.url);
 
     // Route based on path or headers
     const isDiscord = url.pathname.startsWith('/discord') || request.headers.has('x-discord-webhook');
@@ -212,7 +245,23 @@ async function handleWclProxy(request, env) {
           break;
         }
 
-        const retryAfterMs = getRetryAfterMs(response.headers.get('retry-after'), maxBackoffMs);
+        if (response.status === 429) {
+          const retryAfterHeader = response.headers.get('retry-after');
+          if (retryAfterHeader) {
+            const parsedDelayMs = parseRetryAfterHeaderToMs(retryAfterHeader);
+            if (parsedDelayMs > maxBackoffMs) {
+              // The server wants us to wait longer than our maximum backoff window.
+              // Retrying now is guaranteed to be too early and will spam/reinforce the ban.
+              break;
+            }
+          } else {
+            // 429 without a retry-after header should not be retried to avoid hammering.
+            break;
+          }
+        }
+
+        const retryAfterHeader = response.headers.get('retry-after');
+        const retryAfterMs = getRetryAfterMs(retryAfterHeader, maxBackoffMs);
         await sleep(retryAfterMs || Math.min(3000 * Math.pow(2, attempt), maxBackoffMs));
       } catch (err) {
         fetchError = err;
@@ -241,6 +290,7 @@ async function handleWclProxy(request, env) {
           'x-wcl-proxy-attempts': attempts.toString(),
           'x-wcl-proxy-cache': 'miss',
           'x-wcl-proxy-relayed': 'true',
+          'x-wcl-proxy-runtime': 'cloudflare-worker',
         }
       });
     }
@@ -357,6 +407,7 @@ function withProxyHeaders(response, attempts, cacheStatus) {
   headers.set('x-wcl-proxy-attempts', attempts.toString());
   headers.set('x-wcl-proxy-cache', cacheStatus);
   headers.set('x-wcl-proxy-relayed', 'true');
+  headers.set('x-wcl-proxy-runtime', 'cloudflare-worker');
 
   return new Response(response.clone().body, {
     status: response.status,
@@ -404,6 +455,24 @@ function parsePositiveInteger(value, fallback) {
     return fallback;
   }
   return parsed;
+}
+
+function parseRetryAfterHeaderToMs(retryAfter) {
+  if (!retryAfter) {
+    return 0;
+  }
+
+  const seconds = Number.parseFloat(retryAfter);
+  if (Number.isFinite(seconds)) {
+    return seconds * 1000;
+  }
+
+  const retryAt = Date.parse(retryAfter);
+  if (Number.isFinite(retryAt)) {
+    return Math.max(retryAt - Date.now(), 0);
+  }
+
+  return 0;
 }
 
 function getRetryAfterMs(retryAfter, maxBackoffMs) {
